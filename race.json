@@ -1,0 +1,66 @@
+{
+ "asset_class": "stock",
+ "clip_usd": 3000,
+ "legs": [
+  {
+   "price_hint": 135,
+   "symbol": "NVDA",
+   "weight": 0.45
+  },
+  {
+   "price_hint": 729,
+   "symbol": "SPY",
+   "weight": 0.35
+  },
+  {
+   "price_hint": 669,
+   "symbol": "QQQ",
+   "weight": 0.2
+  }
+ ],
+ "lock_bp": 160,
+ "log_path": "runner.log.jsonl",
+ "poll_s": 60,
+ "sl_bp": -85,
+ "slug": "predicted-stocks-week-01",
+ "splits": [
+  {
+   "close": "2026-12-23T21:00:00Z",
+   "entry_from": "2026-12-23T14:40:00Z",
+   "flat_from": "2026-12-23T20:40:00Z",
+   "id": "2026-12-23",
+   "open": "2026-12-23T14:30:00Z"
+  },
+  {
+   "close": "2026-12-24T18:00:00Z",
+   "entry_from": "2026-12-24T14:40:00Z",
+   "flat_from": "2026-12-24T17:40:00Z",
+   "id": "2026-12-24",
+   "open": "2026-12-24T14:30:00Z"
+  },
+  {
+   "close": "2026-12-28T21:00:00Z",
+   "entry_from": "2026-12-28T14:40:00Z",
+   "flat_from": "2026-12-28T20:40:00Z",
+   "id": "2026-12-28",
+   "open": "2026-12-28T14:30:00Z"
+  },
+  {
+   "close": "2026-12-29T21:00:00Z",
+   "entry_from": "2026-12-29T14:40:00Z",
+   "flat_from": "2026-12-29T20:40:00Z",
+   "id": "2026-12-29",
+   "open": "2026-12-29T14:30:00Z"
+  },
+  {
+   "close": "2026-12-30T21:00:00Z",
+   "entry_from": "2026-12-30T14:40:00Z",
+   "flat_from": "2026-12-30T20:40:00Z",
+   "id": "2026-12-30",
+   "open": "2026-12-30T14:30:00Z"
+  }
+ ],
+ "state_path": "runner-state.json",
+ "trim_bp": 90,
+ "trim_frac": 0.34
+}

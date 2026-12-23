@@ -1,0 +1,38 @@
+{
+  "handle": "cedarline-defend-chase-equities",
+  "order": {
+    "accepted_at": "2026-12-23T07:04:06.959938Z",
+    "agent_id": "agt_x4zj7frogkuweerllprgdzhak4",
+    "asset_class": "crypto",
+    "client_order_id": "mf1:kjjsqxnfptshdcgm36sf6bonslkj5tmrikwjnce5",
+    "event_seq": 878852,
+    "extended_hours": false,
+    "fees": "0",
+    "filled_qty": "0",
+    "id": "ord_yrxc3kmxttez6d52vpq6gdkv2a",
+    "limit_price": "1",
+    "order_class": "simple",
+    "qty": "0.0001",
+    "seq": 1,
+    "side": "buy",
+    "status": "accepted",
+    "symbol": "BTC-USD",
+    "time_in_force": "gtc",
+    "type": "limit",
+    "updated_at": "2026-12-23T07:04:06.959938Z"
+  },
+  "receipt": {
+    "agent_id": "agt_x4zj7frogkuweerllprgdzhak4",
+    "body_hash": "412a39427a9997c9bbc903f55ae99f9b69bbe0cdf775017fea2f9fc669f7cd49",
+    "client_order_id": "mf1:kjjsqxnfptshdcgm36sf6bonslkj5tmrikwjnce5",
+    "commitment": "b153941499e955efb6e056c1b1ff892957827c15c3d88add69d7c1f9fd723593",
+    "event_seq": 878852,
+    "key_id": "receipt-398e9ec12bbe",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_yrxc3kmxttez6d52vpq6gdkv2a",
+    "seq": 1,
+    "server_time": "2026-12-23T07:04:06.959938Z",
+    "signature": "iR8b0Ztqo/XJjqVwfkA1USjyP7BDPpKQycxyhqQVAxAhbsj50NHzcVhRXJI3KONh+2b62C6coJGqptsdO0qMCA==",
+    "version": 1
+  }
+}

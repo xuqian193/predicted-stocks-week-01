@@ -1,0 +1,12 @@
+runner-state.json
+runner.log.jsonl
+runner.out
+watchdog.log
+watchdog.pid
+node_modules/
+.env*
+wallet*.json
+transcripts*.tar.gz
+*.key
+*.pem
+runner.lock
