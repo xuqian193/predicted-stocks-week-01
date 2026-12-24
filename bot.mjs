@@ -46,7 +46,15 @@ if (IS_MAIN && existsSync(statePath)) {
 if (!state || typeof state !== 'object' || Array.isArray(state)) { console.error('corrupt state: not an object'); process.exit(4); }
 if (!state.splits || typeof state.splits !== 'object' || Array.isArray(state.splits)) state.splits = {};
 for (const s of Object.values(state.splits)) {
-  if (s && s.pnl_bp != null && !Number.isFinite(s.pnl_bp)) s.pnl_bp = 0;
+  if (s && typeof s === 'object') {
+    if (s.pnl_bp != null && !Number.isFinite(s.pnl_bp)) s.pnl_bp = 0;
+    // Strict booleans: a corrupted "false" string is truthy and must not
+    // read as done/stopped/trimmed.
+    const asBool = (v) => v === true || v === 1 || v === 'true';
+    s.done = asBool(s.done); s.stopped = asBool(s.stopped); s.trimmed = asBool(s.trimmed);
+    s.trim_legs = Array.isArray(s.trim_legs) ? s.trim_legs.filter(x => typeof x === 'string') : [];
+    if (!Number.isFinite(s.entry_started_at) || s.entry_started_at > Date.now()) delete s.entry_started_at;
+  }
 }
 const save = () => {
   if (DRY || !IS_MAIN) return;
@@ -104,13 +112,21 @@ async function positions() {
   return { status, items };
 }
 // Own open race orders (bind order excluded by its mf1: nonce shape).
+// Match ANY mf1.<8hex>. tag, not just the current commit8: after a resubmit
+// switches commit8, a still-open GTC order carrying the old tag is just as
+// able to fill into a later split or double-sell, so it must stay visible
+// to the cancel/entry guards.
 // known=false means "could not read": never treat unknown as none.
 async function ownOpenOrders() {
   const { status, json } = await api('GET', '/v1/orders?status=open');
   const items = json.items || json.orders || (Array.isArray(json) ? json : null);
   if (status !== 200 || !Array.isArray(items)) return { known: false, count: null, ids: [] };
-  const own = items.filter(o => typeof o.client_order_id === 'string' && o.client_order_id.startsWith(`mf1.${COMMIT8}.`));
-  return { known: true, count: own.length, ids: own.map(o => o.id) };
+  // Malformed items (null, non-object) or an own order with no id to cancel
+  // mean the open state is not really known: fail closed, never sell blind.
+  if (items.some(o => !o || typeof o !== 'object')) return { known: false, count: null, ids: [] };
+  const own = items.filter(o => typeof o.client_order_id === 'string' && /^mf1\.[0-9a-f]{8}\./.test(o.client_order_id));
+  if (own.some(o => o.id == null || o.id === '')) return { known: false, count: null, ids: [] };
+  return { known: true, count: own.length, ids: own.map(o => o.id), tags: own.map(o => o.client_order_id) };
 }
 
 async function order(symbol, side, notionalUsd, priceHint, exactQty) {
@@ -136,23 +152,31 @@ async function order(symbol, side, notionalUsd, priceHint, exactQty) {
   // volume_cap: retry the same economic intent at half size, fresh tag number.
   if ((status === 400 || status === 422) && JSON.stringify(json).includes('volume_cap') && notionalUsd > 400) {
     await sleep(5000);
-    return order(symbol, side, notionalUsd / 2, priceHint, exactQty ? exactQty / 2 : undefined);
+    const half = await order(symbol, side, notionalUsd / 2, priceHint, exactQty ? exactQty / 2 : undefined);
+    return { ...half, frac: 0.5 * (half.frac ?? 1) }; // accepted fraction of intent
   }
-  return { status, json };
+  return { status, json, frac: 1 };
 }
 
 // GTC orders do not expire at the close: a stale unfilled order would fill
 // into the next split. Cancel own open race orders before flat/exit/entry
 // decisions (never the mf1: bind order, which has no dot-tag).
-async function cancelOwnOpen() {
+async function cancelOwnOpen(deadlineMs = Infinity) {
   if (DRY) return true;
   const open = await ownOpenOrders();
   if (!open.known) return false; // unknown is not none: caller must not sell blind
   if (open.count === 0) return true;
+  // The open read itself can burn minutes (429 backoff): if the deadline
+  // passed meanwhile, leave working sells alone rather than cancelling
+  // them with no time to send a replacement.
+  if (Date.now() > deadlineMs - 15000) { log({ ev: 'cancel_skip_deadline' }); return false; }
   for (const id of open.ids) {
+    if (Date.now() > deadlineMs - 15000) { log({ ev: 'cancel_skip_deadline' }); return false; }
     const { status } = await api('DELETE', `/v1/orders/${encodeURIComponent(id)}`);
     log({ ev: 'cancel_open', order_id: id, status });
-    if (status < 200 || status >= 300) return false;
+    // 404 = already gone (filled between list and delete): the confirm
+    // loop below is the final arbiter, not this status.
+    if (status !== 404 && (status < 200 || status >= 300)) return false;
   }
   // Confirm the orders actually left the open list before selling again:
   // async fills mean last tick's sell may still be working.
@@ -164,22 +188,58 @@ async function cancelOwnOpen() {
   log({ ev: 'cancel_unconfirmed' });
   return false;
 }
-const posValue = (p) => Math.abs(Number(p.market_value ?? (Number(p.qty) * Number(p.mark_price || 0))));
+// market_value can arrive as ""/0 on a real holding: fall back to qty*mark
+// rather than valuing the position at zero (which would settle/mint over it).
+const posValue = (p) => {
+  const mv = Number(p.market_value);
+  if (Number.isFinite(mv) && mv !== 0) return Math.abs(mv);
+  return Math.abs(Number(p.qty) * Number(p.mark_price || 0));
+};
 const grossOf = (pos) => pos.reduce((a, p) => a + posValue(p), 0);
+// Aggregate lots per symbol: many sub-$5 dust lots must still flatten as one
+// position instead of each being skipped forever.
+function aggregateBasket(pos) {
+  const by = new Map();
+  for (const p of pos) {
+    if (!BASKET.has(p.symbol)) continue;
+    const key = p.symbol + (Number(p.qty) < 0 ? ':short' : ':long');
+    const cur = by.get(key) || { symbol: p.symbol, qty: 0, value: 0 };
+    cur.qty += Number(p.qty); cur.value += Math.sign(Number(p.qty)) * posValue(p);
+    by.set(key, cur);
+  }
+  return [...by.values()]
+    .map(a => ({ symbol: a.symbol, qty: a.qty, market_value: Math.abs(a.value),
+      mark_price: a.qty !== 0 ? a.value / Math.abs(a.qty) : 1 }))
+    .sort((a, b2) => RISK_ORDER.indexOf(a.symbol) - RISK_ORDER.indexOf(b2.symbol));
+}
+// Re-read positions after the exit guard: a working sell cancelled by the
+// guard may have (partly) filled during the cancel, and selling the tick's
+// stale snapshot on top of that fill oversells into a short. Null = unknown.
+async function freshPos(pos) {
+  if (DRY) return pos;
+  const r = await positions();
+  if (r.status !== 200 || !Array.isArray(r.items)) return null;
+  if (r.items.some(p => !p || !Number.isFinite(Number(p.qty)) || !Number.isFinite(posValue(p)))) return null;
+  return r.items;
+}
 
 const RISK_ORDER = ['NVDA', 'QQQ', 'SPY', 'XLP'];
 const BASKET = new Set(cfg.legs.map(l => l.symbol));
 // Exit guard: cancel own open orders and confirm they are gone before any
 // sell. Returns false when open state is unknown or unconfirmed, in which
 // case the caller skips this tick rather than double-sell into a short.
-async function exitGuard() {
+async function exitGuard(deadlineMs = Infinity) {
   if (DRY) return true;
-  return cancelOwnOpen();
+  return cancelOwnOpen(deadlineMs);
 }
 async function flatten(pos, deadlineMs = Infinity) {
-  if (!await exitGuard()) { log({ ev: 'flatten_skip_open_unknown' }); return false; }
-  const sorted = [...pos].filter(p => BASKET.has(p.symbol))
-    .sort((a, b2) => RISK_ORDER.indexOf(a.symbol) - RISK_ORDER.indexOf(b2.symbol));
+  // Deadline first: past it we cannot send a replacement order, so do not
+  // cancel a working sell that might still fill before the close.
+  if (Date.now() > deadlineMs) { log({ ev: 'flatten_deadline' }); return false; }
+  if (!await exitGuard(deadlineMs)) { log({ ev: 'flatten_skip_open_unknown' }); return false; }
+  const fresh = await freshPos(pos);
+  if (!fresh) { log({ ev: 'flatten_skip_fresh_unknown' }); return false; }
+  const sorted = aggregateBasket(fresh);
   for (const p of sorted) {
     const held = Number(p.qty);
     const val = posValue(p);
@@ -204,24 +264,34 @@ async function flatten(pos, deadlineMs = Infinity) {
   }
   return true;
 }
-async function trim(pos, frac) {
-  if (!await exitGuard()) { log({ ev: 'trim_skip_open_unknown' }); return { accepted: 0, wanted: 1 }; }
-  let accepted = 0, wanted = 0;
-  const sorted = [...pos].filter(p => BASKET.has(p.symbol))
-    .sort((a, b2) => RISK_ORDER.indexOf(a.symbol) - RISK_ORDER.indexOf(b2.symbol));
-  for (const p of sorted) {
+async function trim(pos, frac, deadlineMs = Infinity, skipLegs = new Set()) {
+  if (Date.now() > deadlineMs) { log({ ev: 'trim_deadline' }); return { accepted: 0, wanted: 1, doneLegs: [] }; }
+  if (!await exitGuard(deadlineMs)) { log({ ev: 'trim_skip_open_unknown' }); return { accepted: 0, wanted: 1, doneLegs: [] }; }
+  const fresh = await freshPos(pos);
+  if (!fresh) { log({ ev: 'trim_skip_fresh_unknown' }); return { accepted: 0, wanted: 1, doneLegs: [] }; }
+  // Plan first so `wanted` is the full job: a deadline abort mid-trim must
+  // not read as "all wanted accepted" and latch trimmed on a partial trim.
+  const jobs = [];
+  for (const p of aggregateBasket(fresh)) {
     const held = Number(p.qty);
     const val = posValue(p) * frac;
-    if (!(held > 0) || val < 100) continue;
-    const chunks = Math.max(1, Math.ceil(val / cfg.clip_usd));
-    for (let i = 0; i < chunks; i++) {
-      wanted++;
-      const r = await order(p.symbol, 'sell', val / chunks, Number(p.mark_price || 1), held * frac / chunks);
-      if (r.status === 200 || r.status === 202) accepted++;
+    if (!(held > 0) || val < 100 || skipLegs.has(p.symbol)) continue;
+    jobs.push({ p, held, val, chunks: Math.max(1, Math.ceil(val / cfg.clip_usd)) });
+  }
+  const wanted = jobs.reduce((a, j) => a + j.chunks, 0);
+  let accepted = 0;
+  const doneLegs = [];
+  for (const j of jobs) {
+    let legAccepted = 0;
+    for (let i = 0; i < j.chunks; i++) {
+      if (Date.now() > deadlineMs) { log({ ev: 'trim_deadline' }); return { accepted, wanted, doneLegs }; }
+      const r = await order(j.p.symbol, 'sell', j.val / j.chunks, Number(j.p.mark_price || 1), j.held * frac / j.chunks);
+      if (r.status === 200 || r.status === 202) { accepted += r.frac ?? 1; legAccepted += r.frac ?? 1; }
       await sleep(3000); if (DRY) break;
     }
+    if (legAccepted >= j.chunks - 1e-9) doneLegs.push(j.p.symbol);
   }
-  return { accepted, wanted };
+  return { accepted, wanted, doneLegs };
 }
 
 // Defend/base/chase: gross for split idx given banked (completed) split pnl.
@@ -258,7 +328,12 @@ function splitAt(now) {
   return cfg.splits.findIndex(s => now >= Date.parse(s.entry_from) && now < Date.parse(s.close));
 }
 function bankedBp() {
-  return Object.values(state.splits).filter(s => s.done).reduce((a, s) => a + (s.pnl_bp || 0), 0);
+  // Only this race's configured splits count: a stray/foreign record in
+  // state must not move the defend/chase sizing.
+  return cfg.splits.reduce((a, s) => {
+    const st = state.splits[s.id];
+    return a + (st && st.done === true && Number.isFinite(st.pnl_bp) ? st.pnl_bp : 0);
+  }, 0);
 }
 
 async function tick() {
@@ -272,38 +347,218 @@ async function tick() {
     return;
   }
   const pos = posR.items;
-  if (pos.some(p => !Number.isFinite(Number(p.qty)) || !Number.isFinite(posValue(p)))) {
+  if (pos.some(p => !p || typeof p !== 'object' || !Number.isFinite(Number(p.qty))
+      || !Number.isFinite(posValue(p)) || (Number(p.qty) !== 0 && posValue(p) <= 0))) {
+    delete state.flat_confirmed; delete state.flat_confirmed_at; try { save(); } catch {}
     log({ ev: 'bad_tick', why: 'nonfinite_position' }); return;
   }
-  const gross = grossOf(pos.filter(p => BASKET.has(p.symbol)));
+  const aggAll = aggregateBasket(pos);
+  const gross = aggAll.reduce((a, p) => a + posValue(p), 0);
+  const nonBasket = grossOf(pos.filter(p => !BASKET.has(p.symbol)));
+  // Equity/cash/positions consistency: equity - cash is the signed position
+  // value. A transient empty/partial positions read (gross ~0 while cash is
+  // far below equity) must not trigger top-up buys on top of the real book,
+  // settle a split, or mint over it. Tolerance covers fees/dust only.
+  const cashRaw = acct.json.cash;
+  const cashNow = (typeof cashRaw === 'number' || (typeof cashRaw === 'string' && cashRaw !== '')) ? Number(cashRaw) : NaN;
+  let positionsSuspect = false;
+  if (Number.isFinite(cashNow)) {
+    const signed = pos.reduce((a, p) => a + Math.sign(Number(p.qty)) * posValue(p), 0);
+    if (Math.abs((equity - cashNow) - signed) > Math.max(1000, equity * 0.02)) {
+      positionsSuspect = true;
+      log({ ev: 'positions_suspect', equity, cash: cashNow, signed: Math.round(signed), gross: Math.round(gross) });
+      // With no visible book, suspect reads must not settle/mint/buy. With
+      // a visible book, risk exits still run (cash settlement semantics
+      // must never block a stop/flatten); only entry is blocked below.
+      if (gross <= 50) {
+        delete state.flat_confirmed; delete state.flat_confirmed_at; try { save(); } catch {}
+        return;
+      }
+    }
+  }
   const idx = splitAt(now);
   log({ ev: 'tick', equity, gross: Math.round(gross), split: idx >= 0 ? cfg.splits[idx].id : null, n: state.n, banked_bp: Math.round(bankedBp()) });
 
-  // Finalize any past split that never got its flat-phase tick (bot was down
-  // at flat time): with no position held, current equity is its end equity.
-  if (gross <= 50) {
-    for (const s of cfg.splits) {
-      const st = state.splits[s.id];
-      if (st && !st.done && st.start_equity && now >= Date.parse(s.flat_from)) {
-        st.done = true; st.pnl_bp = (equity / st.start_equity - 1) * 1e4; st.end_equity = equity; save();
-        log({ ev: 'split_done_late', split: s.id, pnl_bp: Math.round(st.pnl_bp), banked_bp: Math.round(bankedBp()) });
+  // Current-split record and unsettled-prior detection, needed before the
+  // settle loop: a not-done current record beside an unsettled prior was
+  // minted by adopting the overnight book (a legit current record can only
+  // exist after the prior settled on an earlier gross<=50 tick). Discard it
+  // -- but preserve a stopped/trimmed latch as a tombstone, so a split that
+  // already de-risked never re-opens its full risk budget after recovery.
+  // A done record already banked: keep it, chain-settle the prior at its
+  // start. A prior key present with a corrupted (null/non-object) value is
+  // still an unsettled prior, not "no record".
+  const split = idx >= 0 ? cfg.splits[idx] : null;
+  const priorUnsettled = split ? cfg.splits.some(s => s.id !== split.id
+    && now >= Date.parse(s.flat_from)
+    && Object.hasOwn(state.splits, s.id)
+    && !(state.splits[s.id] && state.splits[s.id].done === true)) : false;
+  const curRaw = split ? state.splits[split.id] : undefined;
+  let cur = (curRaw && typeof curRaw === 'object' && !Array.isArray(curRaw)) ? curRaw : undefined;
+  const validStart = (v) => (typeof v === 'number' || typeof v === 'string') && Number.isFinite(Number(v)) && Number(v) > 0;
+  // Repair a corrupted current start from the previous split's end equity
+  // (segments telescope) instead of silently rebaselining the stop to now.
+  if (cur && !validStart(cur.start_equity)) {
+    let factor = 1;
+    for (let j = idx - 1; j >= 0; j--) {
+      const prev = state.splits[cfg.splits[j].id];
+      if (prev && validStart(prev.end_equity)) {
+        cur.start_equity = Number(prev.end_equity) * factor; save();
+        log({ ev: 'start_equity_repaired', split: split.id, start_equity: cur.start_equity });
+        break;
       }
+      if (prev && prev.done === true && Number.isFinite(prev.pnl_bp)) factor *= 1 + prev.pnl_bp / 1e4;
+    }
+  }
+  const curInvalidStart = !!cur && !validStart(cur.start_equity);
+  const discardContaminated = () => {
+    if (!cur || cur.done === true) return;
+    if (cur.stopped === true || cur.trimmed === true) {
+      cur = state.splits[split.id] = {
+        start_equity: validStart(cur.start_equity) ? Number(cur.start_equity) : equity,
+        stopped: cur.stopped === true, trimmed: cur.trimmed === true, done: false, recovered: true,
+      };
+    } else {
+      delete state.splits[split.id]; cur = undefined;
+    }
+    save();
+  };
+  if (split && priorUnsettled && gross <= 50) discardContaminated();
+  // Recovery flat confirmation: after a guard/stray flatten, or with a prior
+  // still unsettled, require two consecutive gross<=50 ticks before settling
+  // and minting -- one transient empty positions read must not settle the
+  // prior and buy a second book on top of the still-held overnight one.
+  if (split && !cur && gross <= 50 && (priorUnsettled || state.flat_pending === split.id)) {
+    const confirmedAt = Number(state.flat_confirmed_at);
+    if (state.flat_confirmed === split.id && Number.isFinite(confirmedAt)
+        && now - confirmedAt >= 0 && now - confirmedAt <= 900000) {
+      delete state.flat_pending; delete state.flat_confirmed; delete state.flat_confirmed_at; save();
+    } else {
+      // Stale confirmation (crash/downtime between the two ticks) does not
+      // count as consecutive: restart the confirmation clock.
+      state.flat_confirmed = split.id; state.flat_confirmed_at = now; save();
+      log({ ev: 'flat_confirm_wait', split: split.id });
+      return;
+    }
+  }
+
+  // Finalize any past split that never got its flat-phase tick (bot was down
+  // at flat time): with no position held, current equity is its end equity --
+  // UNLESS a later split already recorded a start_equity. Then that start
+  // is this split's end: settling at today's equity would count the later
+  // split's move in both splits' pnl_bp (banked double count). A record
+  // with no usable start_equity settles at 0bp rather than blocking every
+  // later split forever behind the overnight guard below. In the stray
+  // window (session open, entry not yet) defer settling: the entry-window
+  // flat confirmation must see the book flat first, or a transient empty
+  // read settles the prior at the wrong equity.
+  const inStray = idx < 0 && cfg.splits.some(s => now >= Date.parse(s.open) && now < Date.parse(s.close));
+  // Settle gate: never bank a split while an own GTC order is still working
+  // -- its late fill would land in no split's pnl. Cancel and defer a tick;
+  // a fill landing meanwhile is owned by the guard/orphan path next tick.
+  const settleCandidate = gross <= 50 && !inStray && (cfg.splits.some(s =>
+      Object.hasOwn(state.splits, s.id) && now >= Date.parse(s.flat_from)
+      && !(state.splits[s.id] && state.splits[s.id].done === true))
+    || (split && cur && cur.stopped === true && cur.done !== true));
+  if (settleCandidate && !DRY) {
+    const open = await ownOpenOrders();
+    if (!open.known) { log({ ev: 'settle_defer_unknown_open' }); return; }
+    if (open.count > 0) {
+      log({ ev: 'settle_defer_open', count: open.count });
+      if (split) { state.flat_pending = split.id; delete state.flat_confirmed; delete state.flat_confirmed_at; save(); }
+      await cancelOwnOpen(split ? Date.parse(split.close) - 120000 : Infinity);
+      return;
+    }
+  }
+  if (gross <= 50 && !inStray) {
+    for (let i = 0; i < cfg.splits.length; i++) {
+      const s = cfg.splits[i];
+      if (!Object.hasOwn(state.splits, s.id) || now < Date.parse(s.flat_from)) continue;
+      let pst = state.splits[s.id];
+      if (pst && pst.done === true) continue;
+      if (!pst || typeof pst !== 'object' || Array.isArray(pst)) pst = state.splits[s.id] = {};
+      let end = equity;
+      let divisor = 1;
+      for (let j = i + 1; j < cfg.splits.length; j++) {
+        const later = state.splits[cfg.splits[j].id];
+        if (later && validStart(later.start_equity)) { end = Number(later.start_equity) / divisor; break; }
+        // Done intermediate with unusable start: its pnl is already banked,
+        // so divide it back out instead of counting it in this segment too.
+        if (later && later.done === true && Number.isFinite(later.pnl_bp)) divisor *= 1 + later.pnl_bp / 1e4;
+      }
+      const startOk = validStart(pst.start_equity);
+      pst.done = true; pst.pnl_bp = startOk ? (end / Number(pst.start_equity) - 1) * 1e4 : 0; pst.end_equity = end; save();
+      log({ ev: 'split_done_late', split: s.id, pnl_bp: Math.round(pst.pnl_bp), banked_bp: Math.round(bankedBp()) });
     }
   }
   if (idx < 0) {
     // Outside every entry window: if a position somehow remains during a
     // regular session (bot was down at flat time), flatten it now rather
-    // than carry overnight gap risk into the next split.
-    const inSession = cfg.splits.some(s => now >= Date.parse(s.open) && now < Date.parse(s.close));
-    if (inSession && gross > 50) { log({ ev: 'stray_flatten', gross: Math.round(gross) }); await flatten(pos, Date.now() + 18 * 60000); }
+    // than carry overnight gap risk into the next split. This stray window
+    // is only open->entry_from (10 min); the in-split guard below is the
+    // backstop when a restart/network hole covers those 10 minutes.
+    const session = cfg.splits.find(s => now >= Date.parse(s.open) && now < Date.parse(s.close));
+    if (session && gross > 50) {
+      log({ ev: 'stray_flatten', gross: Math.round(gross) });
+      state.flat_pending = session.id; delete state.flat_confirmed; delete state.flat_confirmed_at; save();
+      await flatten(pos, Math.min(Date.now() + 18 * 60000, Date.parse(session.close) - 120000));
+    }
     return;
   }
 
-  const split = cfg.splits[idx];
-  const st = state.splits[split.id] ?? (state.splits[split.id] = { start_equity: equity, stopped: false, trimmed: false, done: false });
-  if (!Number.isFinite(st.start_equity) || st.start_equity <= 0) { st.start_equity = equity; save(); }
+  // Overnight/orphan guard: a position held while an earlier split is still
+  // unsettled, while this split has no record yet, or under a record whose
+  // start_equity is unusable (and unrepairable from the prior end), cannot
+  // be this split's legit entry -- order() saves state (record included)
+  // before any buy is sent, so a legit position always has its record. It
+  // is an overnight carry (missed flat and/or missed stray window), a
+  // delayed GTC fill, or state/positions disagreement after a restart.
+  // Flatten it first and mint NO start_equity until flat is confirmed on
+  // two consecutive ticks (then the old split settles at post-flatten
+  // equity and this split starts from the same equity: no top-up of the
+  // old book, no banked double count). The contaminated record is
+  // discarded only after the flatten attempt, latch preserved as above.
+  // flatten() cancels own open orders (any tag), confirms them gone, then
+  // re-reads positions before selling, so a fill during the cancel is not
+  // sold twice; if open/fresh state is unknown it sells nothing and the
+  // guard retries next tick.
+  if (gross > 50 && (priorUnsettled || !cur || curInvalidStart || (cur.recovered && cur.trimmed && !cur.stopped))) {
+    log({ ev: priorUnsettled ? 'prior_unsettled_flatten' : 'orphan_flatten', split: split.id, gross: Math.round(gross) });
+    state.flat_pending = split.id; delete state.flat_confirmed; delete state.flat_confirmed_at; save();
+    await flatten(pos, Date.parse(split.close) - 120000);
+    if (priorUnsettled || curInvalidStart) discardContaminated();
+    return; // fills are async: never act again on this pre-flatten snapshot
+  }
+  if (!cur) {
+    // Mint only from a clean slate: no non-basket book we cannot manage,
+    // and no own open order that could fill after the mint and be adopted
+    // as this split's legit position. Cancel-and-wait a tick instead; a
+    // fill landing meanwhile is caught by the orphan guard next tick.
+    if (nonBasket > 50) { log({ ev: 'non_basket_block_mint', split: split.id, non_basket: Math.round(nonBasket) }); return; }
+    if (!DRY) {
+      const open = await ownOpenOrders();
+      if (!open.known) { log({ ev: 'mint_skip_unknown_open', split: split.id }); return; }
+      if (open.count > 0) {
+        log({ ev: 'mint_skip_open', split: split.id, count: open.count });
+        await cancelOwnOpen(Date.parse(split.close) - 120000); return;
+      }
+    }
+    cur = state.splits[split.id] = { start_equity: equity, stopped: false, trimmed: false, done: false, created_at: now };
+    save(); // mint is durable immediately: live and restarted behavior agree
+  }
+  const st = cur;
+  if (!validStart(st.start_equity)) { st.start_equity = equity; save(); log({ ev: 'start_equity_reset_flat', split: split.id }); }
+  st.start_equity = Number(st.start_equity);
   const pnlBp = (equity / st.start_equity - 1) * 1e4;
   const flatFrom = Date.parse(split.flat_from);
+  // A short basket book is never a legit state for this long-only basket
+  // (oversell residue): cover it before any hold/trim logic can ride it.
+  const shortGross = aggregateBasket(pos).filter(p => Number(p.qty) < 0).reduce((a, p) => a + posValue(p), 0);
+  if (shortGross > 50) {
+    log({ ev: 'short_flatten', split: split.id, short_gross: Math.round(shortGross) });
+    await flatten(pos, Date.parse(split.close) - 120000);
+    return;
+  }
 
   // Flat phase: lock the split return before the close, every session.
   if (now >= flatFrom) {
@@ -331,36 +586,69 @@ async function tick() {
   }
   if (pnlBp >= cfg.trim_bp && !st.trimmed && gross > equity * 0.2) {
     log({ ev: 'trim', split: split.id, pnl_bp: Math.round(pnlBp) });
-    const t = await trim(pos, cfg.trim_frac);
-    if (t.wanted > 0 && t.accepted >= t.wanted) { st.trimmed = true; save(); } // latch only when every leg trimmed
+    const t = await trim(pos, cfg.trim_frac, Date.parse(split.close) - 120000, new Set(st.trim_legs || []));
+    st.trim_legs = [...new Set([...(st.trim_legs || []), ...t.doneLegs])];
+    if (t.wanted > 0 && t.accepted >= t.wanted - 1e-9) { st.trimmed = true; }
+    save(); // latch only when every leg fully trimmed; done legs never re-trim
     return; // remainder rides; never re-buy (no churn)
   }
   if (st.trimmed) return;
 
   // Entry / top-up toward the state-machine gross, staged over the first
   // hour (50% / 80% / 100%) so one print cannot set the whole split.
+  if (nonBasket > 50) { log({ ev: 'non_basket_block_entry', split: split.id, non_basket: Math.round(nonBasket) }); return; }
   const targetGross = grossFor(idx, bankedBp(), cfg.splits.length, cfg, split.id);
   const minsIn = (now - Date.parse(split.entry_from)) / 60000;
-  const stage = minsIn < 15 ? 0.55 : minsIn < 40 ? 0.85 : 1.0;
-  const cash = Number(acct.json.cash);
+  // Stage by record age as well as clock: a late recovery/late start must
+  // not jump straight to full gross on its first entry tick.
+  const ageMins = Number.isFinite(st.entry_started_at) ? (now - st.entry_started_at) / 60000 : 0;
+  const stageMins = Math.min(minsIn, ageMins);
+  const stage = stageMins < 15 ? 0.55 : stageMins < 40 ? 0.85 : 1.0;
+  const cash = cashNow; // null/"" cash is unknown, not zero
   let target = equity * targetGross * stage;
   if (Number.isFinite(cash)) target = Math.min(target, gross + Math.max(0, cash) * 0.98);
   if (gross > equity * targetGross * 1.18 && gross > 1000) {
     log({ ev: 'over_gross_trim', gross: Math.round(gross), target_gross: targetGross });
-    await trim(pos, 1 - (equity * targetGross) / gross); return;
+    await trim(pos, 1 - (equity * targetGross) / gross, Date.parse(split.close) - 120000); return;
   }
   if (gross >= target * 0.92) return;
+  if (positionsSuspect) { log({ ev: 'entry_block_suspect', split: split.id }); return; }
   if (!DRY) {
     const open = await ownOpenOrders();
     if (!open.known) { log({ ev: 'entry_skip_unknown_open' }); return; } // fail closed: never double-buy blind
-    if (open.count > 0) { log({ ev: 'entry_skip_open', count: open.count }); await cancelOwnOpen(); return; }
+    if (open.count > 0) {
+      let stale = (open.tags || []).some(t => !t.startsWith(`mf1.${COMMIT8}.`));
+      if (!stale) {
+        // Own entry clips still working: wait for fills, never cancel/delete
+        // under them -- unless they have hung >30min, then treat as stale.
+        if (!Number.isFinite(state.entry_open_since)) { state.entry_open_since = now; save(); }
+        if (now - state.entry_open_since <= 30 * 60000) {
+          log({ ev: 'entry_skip_open', count: open.count, stale }); return;
+        }
+        stale = true; log({ ev: 'entry_open_timeout', split: split.id });
+      }
+      delete state.entry_open_since;
+      log({ ev: 'entry_skip_open', count: open.count, stale });
+      // A stale-tag order appearing between the mint check and here must not
+      // be adopted by the fresh record if it fills after the cancel: with no
+      // position held yet, drop the record so the orphan guard owns any fill.
+      if (gross <= 50 && !st.done && !st.stopped && !st.trimmed) {
+        delete state.splits[split.id];
+        state.flat_pending = split.id; delete state.flat_confirmed; delete state.flat_confirmed_at; save();
+      }
+      await cancelOwnOpen(Date.parse(split.close) - 120000); return;
+    }
   }
+  if (!Number.isFinite(st.entry_started_at)) { st.entry_started_at = now; save(); }
   log({ ev: 'entry', split: split.id, target_gross: targetGross, stage, gross: Math.round(gross), target: Math.round(target) });
   // Interleaved clips: one clip per leg per round, so a mid-entry death
   // leaves a scaled basket, not a single-leg position.
+  const agg = aggregateBasket(pos);
   const needs = cfg.legs.map(leg => {
-    const legPos = pos.find(p => p.symbol === leg.symbol);
-    return { leg, need: target * leg.weight - (legPos ? posValue(legPos) : 0),
+    const legPos = agg.find(p => p.symbol === leg.symbol && Number(p.qty) > 0);
+    const legValue = agg.filter(p => p.symbol === leg.symbol)
+      .reduce((a, p) => a + Math.sign(Number(p.qty)) * posValue(p), 0);
+    return { leg, need: target * leg.weight - legValue,
              hint: Number(legPos?.mark_price) > 0 ? Number(legPos.mark_price) : leg.price_hint };
   });
   let rounds = 0;
